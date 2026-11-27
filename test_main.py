@@ -120,6 +120,29 @@ class CliTests(unittest.TestCase):
         mock_install.assert_called_once()
         mock_relaunch.assert_called_once_with(exe)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only UAC elevation test")
+    def test_run_silent_installer_requests_elevation_when_not_admin(self) -> None:
+        installer = Path("C:/tmp/picpick_inst.exe")
+        with (
+            mock.patch.object(main, "is_admin", return_value=False),
+            mock.patch.object(main, "_run_elevated_installer") as mock_elevated,
+            mock.patch.object(main.subprocess, "run") as mock_run,
+        ):
+            main.run_silent_installer(installer)
+        mock_elevated.assert_called_once_with(installer)
+        mock_run.assert_not_called()
+
+    def test_run_silent_installer_runs_directly_when_admin(self) -> None:
+        installer = Path("C:/tmp/picpick_inst.exe")
+        with (
+            mock.patch.object(main, "is_admin", return_value=True),
+            mock.patch.object(main, "_run_elevated_installer") as mock_elevated,
+            mock.patch.object(main.subprocess, "run") as mock_run,
+        ):
+            main.run_silent_installer(installer)
+        mock_run.assert_called_once_with([str(installer), "/S"], check=True)
+        mock_elevated.assert_not_called()
+
 
 @unittest.skipUnless(sys.platform == "win32", "Windows-only PE version test")
 class WindowsFileVersionTests(unittest.TestCase):

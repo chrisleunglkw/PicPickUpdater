@@ -77,6 +77,26 @@ class _VSFixedFileInfo(ctypes.Structure):
     ]
 
 
+class _ShellExecuteInfoW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("fMask", wintypes.ULONG),
+        ("hwnd", wintypes.HWND),
+        ("lpVerb", wintypes.LPCWSTR),
+        ("lpFile", wintypes.LPCWSTR),
+        ("lpParameters", wintypes.LPCWSTR),
+        ("lpDirectory", wintypes.LPCWSTR),
+        ("nShow", ctypes.c_int),
+        ("hInstApp", wintypes.HINSTANCE),
+        ("lpIDList", ctypes.c_void_p),
+        ("lpClass", wintypes.LPCWSTR),
+        ("hkeyClass", wintypes.HKEY),
+        ("dwHotKey", wintypes.DWORD),
+        ("hIconOrMonitor", wintypes.HANDLE),
+        ("hProcess", wintypes.HANDLE),
+    ]
+
+
 def parse_version(version_str: str) -> tuple[int, ...]:
     """Parse a dotted version string like '7.7.0' into a comparable integer tuple."""
     parts = [int(part) for part in version_str.strip().split(".")]
@@ -274,16 +294,65 @@ def relaunch_app(exe_path: Path) -> None:
     )
 
 
+def is_admin() -> bool:
+    """Return True if the current process has Administrator privileges on Windows."""
+    if sys.platform != "win32":
+        return False
+    return bool(ctypes.windll.shell32.IsUserAnAdmin())
+
+
+def _run_elevated_installer(installer_path: Path) -> None:
+    """Launch installer_path /S with UAC elevation and wait for its exit code."""
+    see_mask_nocloseprocess = 0x00000040
+    infinite = 0xFFFFFFFF
+    sw_hide = 0
+
+    sei = _ShellExecuteInfoW()
+    sei.cbSize = ctypes.sizeof(_ShellExecuteInfoW)
+    sei.fMask = see_mask_nocloseprocess
+    sei.lpVerb = "runas"
+    sei.lpFile = str(installer_path)
+    sei.lpParameters = "/S"
+    sei.lpDirectory = str(installer_path.parent)
+    sei.nShow = sw_hide
+
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    if not shell32.ShellExecuteExW(ctypes.byref(sei)):
+        err = ctypes.get_last_error()
+        if err == 1223:  # ERROR_CANCELLED
+            raise PermissionError("Administrator permission (UAC) was cancelled by the user.")
+        raise ctypes.WinError(err)
+
+    if not sei.hProcess:
+        return
+
+    try:
+        kernel32.WaitForSingleObject(sei.hProcess, infinite)
+        exit_code = wintypes.DWORD(0)
+        if not kernel32.GetExitCodeProcess(sei.hProcess, ctypes.byref(exit_code)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if exit_code.value != 0:
+            raise subprocess.CalledProcessError(exit_code.value, [str(installer_path), "/S"])
+    finally:
+        kernel32.CloseHandle(sei.hProcess)
+
+
 def run_silent_installer(installer_path: Path) -> None:
-    """Run the downloaded PicPick installer silently and wait for completion."""
+    """Run the downloaded PicPick installer silently, requesting UAC elevation if needed."""
+    if sys.platform == "win32" and not is_admin():
+        logger.info("Requesting administrator privileges (UAC) for silent installer...")
+        _run_elevated_installer(installer_path)
+        return
+
     try:
         subprocess.run([str(installer_path), "/S"], check=True)
     except OSError as exc:
         if getattr(exc, "winerror", None) == 740:
-            raise PermissionError(
-                "Administrator privileges (UAC elevation) are required to install PicPick. "
-                "Re-run this script from an elevated terminal."
-            ) from exc
+            logger.info("Requesting administrator privileges (UAC) for silent installer...")
+            _run_elevated_installer(installer_path)
+            return
         raise
 
 
