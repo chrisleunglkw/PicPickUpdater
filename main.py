@@ -239,15 +239,62 @@ def fetch_latest_release(download_page: str = DOWNLOAD_PAGE, timeout: int = 15) 
     return parse_download_page(html, base_url=download_page)
 
 
-def download_installer(exe_url: str, dest_dir: Path, timeout: int = 120) -> Path:
-    """Download the installer executable into dest_dir and return its Path."""
+def download_installer(
+    exe_url: str, dest_dir: Path, timeout: int = 120, max_retries: int = 5
+) -> Path:
+    """Download the installer into dest_dir, resuming truncated transfers and verifying size."""
     filename = Path(urllib.parse.urlparse(exe_url).path).name or "picpick_inst.exe"
     dest_path = dest_dir / filename
-    req = urllib.request.Request(exe_url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp, dest_path.open("wb") as out_file:
-        shutil.copyfileobj(resp, out_file)
-    if not dest_path.is_file() or dest_path.stat().st_size == 0:
+    expected_size: int | None = None
+    downloaded = 0
+
+    for attempt in range(max_retries + 1):
+        headers = {"User-Agent": USER_AGENT}
+        mode = "wb"
+        if downloaded > 0:
+            headers["Range"] = f"bytes={downloaded}-"
+            mode = "ab"
+
+        req = urllib.request.Request(exe_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            if downloaded > 0 and status != 206:
+                # Server ignored Range; restart from byte 0.
+                downloaded = 0
+                mode = "wb"
+            content_length = resp.headers.get("Content-Length")
+            if content_length is not None and content_length.isdigit():
+                length_val = int(content_length)
+                if mode == "wb":
+                    expected_size = length_val
+                elif expected_size is None:
+                    expected_size = downloaded + length_val
+
+            with dest_path.open(mode) as out_file:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_file.write(chunk)
+                    downloaded += len(chunk)
+
+        if expected_size is None or downloaded >= expected_size:
+            break
+        logger.warning(
+            "Download interrupted (%d / %d bytes); resuming (attempt %d/%d)...",
+            downloaded,
+            expected_size,
+            attempt + 1,
+            max_retries,
+        )
+
+    actual_size = dest_path.stat().st_size if dest_path.is_file() else 0
+    if actual_size == 0:
         raise RuntimeError(f"Downloaded installer is missing or empty: {dest_path}")
+    if expected_size is not None and actual_size != expected_size:
+        raise RuntimeError(
+            f"Incomplete installer download: got {actual_size} bytes, expected {expected_size} bytes."
+        )
     return dest_path
 
 

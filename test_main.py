@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -156,6 +157,39 @@ class CliTests(unittest.TestCase):
             mock_runner.call_args_list,
             [mock.call(installer, ["/S"]), mock.call(installer, [])],
         )
+
+    def test_download_installer_resumes_truncated_transfer(self) -> None:
+        class FakeResponse:
+            def __init__(self, data: bytes, status: int, content_length: int) -> None:
+                self._data = data
+                self._pos = 0
+                self.status = status
+                self.headers = {"Content-Length": str(content_length)}
+
+            def read(self, size: int = -1) -> bytes:
+                if self._pos >= len(self._data):
+                    return b""
+                end = len(self._data) if size < 0 else self._pos + size
+                chunk = self._data[self._pos : end]
+                self._pos += len(chunk)
+                return chunk
+
+            def __enter__(self) -> "FakeResponse":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        responses = [
+            FakeResponse(b"hello ", status=200, content_length=11),
+            FakeResponse(b"world", status=206, content_length=5),
+        ]
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            mock.patch.object(main.urllib.request, "urlopen", side_effect=responses),
+        ):
+            out = main.download_installer("https://example.com/picpick_inst.exe", Path(tmp_dir))
+            self.assertEqual(out.read_bytes(), b"hello world")
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows-only PE version test")
