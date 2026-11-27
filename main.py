@@ -1,59 +1,365 @@
-#   For exe version validation
-import win32api
-#   For comparing official webpage verison
-from selenium import webdriver
-from selenium.webdriver.common.by import By
-import wget
-import subprocess, os, time
-import psutil
+"""PicPickUpdater: Check for and silently install PicPick updates on Windows."""
 
-#   Get file version of the exe file
-#   https://stackoverflow.com/questions/68774795/grabbing-full-file-version-of-an-exe-in-python
-def get_file_version(path):
-    info = win32api.GetFileVersionInfo(path, '\\')
-    ms = info['FileVersionMS']
-    ls = info['FileVersionLS']
-    return (str(win32api.HIWORD(ms)) + "." + str(win32api.LOWORD(ms))
-     + "." + str(win32api.HIWORD(ls))) 
+from __future__ import annotations
 
-def checkIfProcessRunning(processName):
-    #Iterate over the all the running process
-    for proc in psutil.process_iter():
+import argparse
+import ctypes
+from ctypes import wintypes
+from html.parser import HTMLParser
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+
+if sys.platform == "win32":
+    import winreg
+else:
+    winreg = None  # type: ignore[assignment]
+
+DOWNLOAD_PAGE = "https://picpick.app/en/download/free"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+VERSION_RE = re.compile(r"/(\d+(?:\.\d+)+)/")
+
+logger = logging.getLogger("picpick_updater")
+
+
+class _DownloadLinkParser(HTMLParser):
+    """Extract the PicPick installer download URL from the download page."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dwstart_href: str | None = None
+        self.fallback_href: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "a":
+            return
+        attr_map = dict(attrs)
+        href = attr_map.get("href")
+        if not href:
+            return
+        if attr_map.get("id") == "dwstart" and self.dwstart_href is None:
+            self.dwstart_href = href
+        elif href.lower().endswith(".exe") and "picpick" in href.lower() and self.fallback_href is None:
+            self.fallback_href = href
+
+    @property
+    def download_url(self) -> str | None:
+        return self.dwstart_href or self.fallback_href
+
+
+class _VSFixedFileInfo(ctypes.Structure):
+    _fields_ = [
+        ("dwSignature", wintypes.DWORD),
+        ("dwStrucVersion", wintypes.DWORD),
+        ("dwFileVersionMS", wintypes.DWORD),
+        ("dwFileVersionLS", wintypes.DWORD),
+        ("dwProductVersionMS", wintypes.DWORD),
+        ("dwProductVersionLS", wintypes.DWORD),
+        ("dwFileFlagsMask", wintypes.DWORD),
+        ("dwFileFlags", wintypes.DWORD),
+        ("dwFileOS", wintypes.DWORD),
+        ("dwFileType", wintypes.DWORD),
+        ("dwFileSubtype", wintypes.DWORD),
+        ("dwFileDateMS", wintypes.DWORD),
+        ("dwFileDateLS", wintypes.DWORD),
+    ]
+
+
+def parse_version(version_str: str) -> tuple[int, ...]:
+    """Parse a dotted version string like '7.7.0' into a comparable integer tuple."""
+    parts = [int(part) for part in version_str.strip().split(".")]
+    if not parts:
+        raise ValueError(f"Invalid version string: {version_str!r}")
+    return tuple(parts)
+
+
+def compare_versions(current: str, latest: str) -> int:
+    """Compare two version strings. Returns -1 if current < latest, 0 if equal, 1 if current > latest."""
+    cur_parts = list(parse_version(current))
+    lat_parts = list(parse_version(latest))
+    max_len = max(len(cur_parts), len(lat_parts))
+    cur_parts.extend([0] * (max_len - len(cur_parts)))
+    lat_parts.extend([0] * (max_len - len(lat_parts)))
+    if cur_parts < lat_parts:
+        return -1
+    if cur_parts > lat_parts:
+        return 1
+    return 0
+
+
+def get_file_version(path: Path) -> str:
+    """Read the Windows PE file version (major.minor.patch.build) using ctypes."""
+    if sys.platform != "win32":
+        raise RuntimeError("Reading PE file versions is only supported on Windows.")
+    if not path.is_file():
+        raise FileNotFoundError(f"Executable not found: {path}")
+
+    version_dll = ctypes.WinDLL("version", use_last_error=True)
+    handle = wintypes.DWORD(0)
+    path_str = str(path)
+    size = version_dll.GetFileVersionInfoSizeW(path_str, ctypes.byref(handle))
+    if size == 0:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    buf = ctypes.create_string_buffer(size)
+    if not version_dll.GetFileVersionInfoW(path_str, 0, size, buf):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    ptr = ctypes.c_void_p()
+    length = wintypes.UINT(0)
+    if not version_dll.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    info = ctypes.cast(ptr, ctypes.POINTER(_VSFixedFileInfo)).contents
+    ms = info.dwFileVersionMS
+    ls = info.dwFileVersionLS
+    return f"{(ms >> 16) & 0xFFFF}.{ms & 0xFFFF}.{(ls >> 16) & 0xFFFF}.{ls & 0xFFFF}"
+
+
+def _find_from_registry() -> Path | None:
+    """Search Windows Uninstall registry keys for PicPick's installation path."""
+    if winreg is None:
+        return None
+
+    uninstall_roots = [
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ]
+    for hive, subkey_path in uninstall_roots:
         try:
-            # Check if process name contains the given name string.
-            if processName.lower() in proc.name().lower():
-                return True
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-            pass
-    return False
-
-print("Checking for latest version...")
-#   Download URL
-downloadPage = "https://picpick.app/en/download/free"
-#   Use Edge
-driver = webdriver.Edge()
-driver.minimize_window()
-driver.get(downloadPage)
-#   Find the link
-exeURL = driver.find_element("id", 'dwstart')
-exeURL = exeURL.get_attribute('href')
-driver.close()
-
-latestVersion = exeURL.split("/")[3]
-
-currentVersion = get_file_version("C:\Program Files (x86)\PicPick\picpick.exe") 
-
-if(currentVersion != latestVersion):
-    response = wget.download(exeURL, exeURL.split("/")[4])
-    if(os.path.exists(exeURL.split("/")[4])):
-        os.system(exeURL.split("/")[4] + " /S")
-        #   If the installer is not running we are good to delete the installer
-        while(True):
-            if not (checkIfProcessRunning(exeURL.split("/")[4].split(".")[0])): break
-        os.remove(exeURL.split("/")[4])
-        
-
-    
-    
+            with winreg.OpenKey(hive, subkey_path) as root_key:
+                num_subkeys = winreg.QueryInfoKey(root_key)[0]
+                for idx in range(num_subkeys):
+                    try:
+                        name = winreg.EnumKey(root_key, idx)
+                        with winreg.OpenKey(root_key, name) as app_key:
+                            display_name, _ = winreg.QueryValueEx(app_key, "DisplayName")
+                            if "picpick" not in str(display_name).lower():
+                                continue
+                            for value_name in ("InstallLocation", "DisplayIcon"):
+                                try:
+                                    raw_val, _ = winreg.QueryValueEx(app_key, value_name)
+                                    cleaned = str(raw_val).strip().strip('"').split(",")[0]
+                                    candidate = Path(cleaned)
+                                    if candidate.is_dir():
+                                        candidate = candidate / "picpick.exe"
+                                    if candidate.is_file():
+                                        return candidate
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return None
 
 
+def find_picpick_exe(explicit_path: str | None = None) -> Path | None:
+    """Locate picpick.exe via explicit path, Windows Registry, or common install directories."""
+    if explicit_path:
+        path = Path(explicit_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Specified PicPick executable not found: {path}")
+        return path
+
+    reg_path = _find_from_registry()
+    if reg_path is not None:
+        return reg_path
+
+    candidates = [
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "PicPick" / "picpick.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "PicPick" / "picpick.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "PicPick" / "picpick.exe",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def extract_version_from_url(exe_url: str) -> str:
+    """Extract the semantic version from a PicPick installer URL."""
+    parsed = urllib.parse.urlparse(exe_url)
+    match = VERSION_RE.search(parsed.path)
+    if not match:
+        raise ValueError(f"Could not extract version from download URL: {exe_url}")
+    return match.group(1)
+
+
+def parse_download_page(html: str, base_url: str = DOWNLOAD_PAGE) -> tuple[str, str]:
+    """Parse the PicPick download page HTML and return (latest_version, installer_url)."""
+    parser = _DownloadLinkParser()
+    parser.feed(html)
+    if not parser.download_url:
+        raise RuntimeError("Could not find the PicPick download link on the page.")
+    exe_url = urllib.parse.urljoin(base_url, parser.download_url)
+    latest_version = extract_version_from_url(exe_url)
+    return latest_version, exe_url
+
+
+def fetch_latest_release(download_page: str = DOWNLOAD_PAGE, timeout: int = 15) -> tuple[str, str]:
+    """Fetch the PicPick download page and return (latest_version, installer_url)."""
+    req = urllib.request.Request(download_page, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        charset = resp.headers.get_content_charset() or "utf-8"
+        html = resp.read().decode(charset, errors="replace")
+    return parse_download_page(html, base_url=download_page)
+
+
+def download_installer(exe_url: str, dest_dir: Path, timeout: int = 120) -> Path:
+    """Download the installer executable into dest_dir and return its Path."""
+    filename = Path(urllib.parse.urlparse(exe_url).path).name or "picpick_inst.exe"
+    dest_path = dest_dir / filename
+    req = urllib.request.Request(exe_url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, dest_path.open("wb") as out_file:
+        shutil.copyfileobj(resp, out_file)
+    if not dest_path.is_file() or dest_path.stat().st_size == 0:
+        raise RuntimeError(f"Downloaded installer is missing or empty: {dest_path}")
+    return dest_path
+
+
+def is_process_running(exe_name: str = "picpick.exe") -> bool:
+    """Return True if a process with exe_name is currently running on Windows."""
+    if sys.platform != "win32":
+        return False
+    result = subprocess.run(
+        ["tasklist", "/FI", f"IMAGENAME eq {exe_name}", "/FO", "CSV", "/NH"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return exe_name.lower() in result.stdout.lower()
+
+
+def run_silent_installer(installer_path: Path) -> None:
+    """Run the downloaded PicPick installer silently and wait for completion."""
+    try:
+        subprocess.run([str(installer_path), "/S"], check=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 740:
+            raise PermissionError(
+                "Administrator privileges (UAC elevation) are required to install PicPick. "
+                "Re-run this script from an elevated terminal."
+            ) from exc
+        raise
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Check for and install PicPick updates.")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Check current and latest versions without downloading or installing.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show the update actions that would be taken without executing them.",
+    )
+    parser.add_argument(
+        "--install",
+        action="store_true",
+        help="Install PicPick even if it is not currently installed.",
+    )
+    parser.add_argument(
+        "--exe-path",
+        help="Explicit path to picpick.exe (skips auto-detection).",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Enable verbose debug logging.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(message)s",
+    )
+
+    try:
+        exe_path = find_picpick_exe(args.exe_path)
+    except FileNotFoundError as exc:
+        logger.error("%s", exc)
+        return 1
+
+    current_version: str | None = None
+    if exe_path is not None:
+        current_version = get_file_version(exe_path)
+        logger.info("Installed PicPick: %s (version %s)", exe_path, current_version)
+    elif args.install:
+        logger.info("PicPick is not currently installed; will perform a fresh install.")
+    else:
+        logger.error(
+            "PicPick installation not found. Pass --exe-path to specify picpick.exe "
+            "or --install to install it."
+        )
+        return 1
+
+    logger.info("Checking for latest PicPick version...")
+    try:
+        latest_version, exe_url = fetch_latest_release()
+    except (urllib.error.URLError, ValueError, RuntimeError) as exc:
+        logger.error("Failed to check latest version: %s", exc)
+        return 1
+
+    logger.info("Latest PicPick version: %s (%s)", latest_version, exe_url)
+
+    if current_version is not None:
+        cmp = compare_versions(current_version, latest_version)
+        if cmp == 0:
+            logger.info("PicPick is already up to date.")
+            return 0
+        if cmp > 0:
+            logger.info(
+                "Installed version (%s) is newer than the website version (%s); skipping.",
+                current_version,
+                latest_version,
+            )
+            return 0
+
+    if args.check:
+        logger.info("Update available: %s -> %s", current_version or "not installed", latest_version)
+        return 0
+
+    if args.dry_run:
+        logger.info("[dry-run] Would download %s and run silent installer (/S).", exe_url)
+        return 0
+
+    if is_process_running("picpick.exe"):
+        logger.warning(
+            "picpick.exe is currently running. Close it if the silent installer cannot replace files."
+        )
+
+    with tempfile.TemporaryDirectory(prefix="picpick_updater_") as tmp_dir:
+        logger.info("Downloading %s...", exe_url)
+        installer_path = download_installer(exe_url, Path(tmp_dir))
+        logger.info("Running silent installer %s...", installer_path.name)
+        try:
+            run_silent_installer(installer_path)
+        except (PermissionError, subprocess.CalledProcessError) as exc:
+            logger.error("Installation failed: %s", exc)
+            return 1
+
+    logger.info("PicPick successfully updated to %s.", latest_version)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
