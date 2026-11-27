@@ -116,7 +116,8 @@ class CliTests(unittest.TestCase):
         ):
             code = main.main([])
         self.assertEqual(code, 0)
-        mock_stop.assert_called_once_with("picpick.exe")
+        mock_stop.assert_any_call("picpick.exe")
+        mock_stop.assert_any_call("picpick_uploader.exe")
         mock_install.assert_called_once()
         mock_relaunch.assert_called_once_with(exe)
 
@@ -129,7 +130,7 @@ class CliTests(unittest.TestCase):
             mock.patch.object(main.subprocess, "run") as mock_run,
         ):
             main.run_silent_installer(installer)
-        mock_elevated.assert_called_once_with(installer)
+        mock_elevated.assert_called_once_with(installer, ["/S"])
         mock_run.assert_not_called()
 
     def test_run_silent_installer_runs_directly_when_admin(self) -> None:
@@ -142,6 +143,19 @@ class CliTests(unittest.TestCase):
             main.run_silent_installer(installer)
         mock_run.assert_called_once_with([str(installer), "/S"], check=True)
         mock_elevated.assert_not_called()
+
+    def test_run_silent_installer_falls_back_to_interactive_on_exit_2(self) -> None:
+        installer = Path("C:/tmp/picpick_inst.exe")
+        with mock.patch.object(
+            main,
+            "_run_installer_with_args",
+            side_effect=[main.subprocess.CalledProcessError(2, [str(installer), "/S"]), None],
+        ) as mock_runner:
+            main.run_silent_installer(installer, allow_interactive_fallback=True)
+        self.assertEqual(
+            mock_runner.call_args_list,
+            [mock.call(installer, ["/S"]), mock.call(installer, [])],
+        )
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows-only PE version test")

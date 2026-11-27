@@ -301,10 +301,11 @@ def is_admin() -> bool:
     return bool(ctypes.windll.shell32.IsUserAnAdmin())
 
 
-def _run_elevated_installer(installer_path: Path) -> None:
-    """Launch installer_path /S with UAC elevation and wait for its exit code."""
+def _run_elevated_installer(installer_path: Path, args: list[str]) -> None:
+    """Launch installer_path with UAC elevation and wait for its exit code."""
     see_mask_nocloseprocess = 0x00000040
     infinite = 0xFFFFFFFF
+    sw_show = 1
     sw_hide = 0
 
     sei = _ShellExecuteInfoW()
@@ -312,9 +313,9 @@ def _run_elevated_installer(installer_path: Path) -> None:
     sei.fMask = see_mask_nocloseprocess
     sei.lpVerb = "runas"
     sei.lpFile = str(installer_path)
-    sei.lpParameters = "/S"
+    sei.lpParameters = subprocess.list2cmdline(args) if args else None
     sei.lpDirectory = str(installer_path.parent)
-    sei.nShow = sw_hide
+    sei.nShow = sw_hide if "/S" in args else sw_show
 
     shell32 = ctypes.WinDLL("shell32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -334,24 +335,39 @@ def _run_elevated_installer(installer_path: Path) -> None:
         if not kernel32.GetExitCodeProcess(sei.hProcess, ctypes.byref(exit_code)):
             raise ctypes.WinError(ctypes.get_last_error())
         if exit_code.value != 0:
-            raise subprocess.CalledProcessError(exit_code.value, [str(installer_path), "/S"])
+            raise subprocess.CalledProcessError(exit_code.value, [str(installer_path), *args])
     finally:
         kernel32.CloseHandle(sei.hProcess)
 
 
-def run_silent_installer(installer_path: Path) -> None:
-    """Run the downloaded PicPick installer silently, requesting UAC elevation if needed."""
+def _run_installer_with_args(installer_path: Path, args: list[str]) -> None:
+    """Run installer_path with args, requesting UAC elevation if not running as admin."""
     if sys.platform == "win32" and not is_admin():
-        logger.info("Requesting administrator privileges (UAC) for silent installer...")
-        _run_elevated_installer(installer_path)
+        logger.info("Requesting administrator privileges (UAC) for installer...")
+        _run_elevated_installer(installer_path, args)
         return
 
     try:
-        subprocess.run([str(installer_path), "/S"], check=True)
+        subprocess.run([str(installer_path), *args], check=True)
     except OSError as exc:
         if getattr(exc, "winerror", None) == 740:
-            logger.info("Requesting administrator privileges (UAC) for silent installer...")
-            _run_elevated_installer(installer_path)
+            logger.info("Requesting administrator privileges (UAC) for installer...")
+            _run_elevated_installer(installer_path, args)
+            return
+        raise
+
+
+def run_silent_installer(installer_path: Path, *, allow_interactive_fallback: bool = True) -> None:
+    """Run the PicPick installer silently (/S), falling back to GUI mode if /S aborts."""
+    try:
+        _run_installer_with_args(installer_path, ["/S"])
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 2 and allow_interactive_fallback:
+            logger.warning(
+                "Silent install (/S) was aborted by the PicPick installer (exit code 2). "
+                "Launching the interactive installer instead..."
+            )
+            _run_installer_with_args(installer_path, [])
             return
         raise
 
@@ -386,6 +402,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--no-relaunch",
         action="store_true",
         help="Do not relaunch picpick.exe after updating if it was running.",
+    )
+    parser.add_argument(
+        "--silent-only",
+        action="store_true",
+        help="Fail instead of falling back to the interactive installer if /S aborts.",
     )
     parser.add_argument(
         "-v",
@@ -462,6 +483,7 @@ def main(argv: list[str] | None = None) -> int:
             logger.info("Closing running picpick.exe before updating...")
             try:
                 stop_process("picpick.exe")
+                stop_process("picpick_uploader.exe")
             except RuntimeError as exc:
                 logger.error("%s", exc)
                 return 1
@@ -471,7 +493,10 @@ def main(argv: list[str] | None = None) -> int:
         installer_path = download_installer(exe_url, Path(tmp_dir))
         logger.info("Running silent installer %s...", installer_path.name)
         try:
-            run_silent_installer(installer_path)
+            run_silent_installer(
+                installer_path,
+                allow_interactive_fallback=not args.silent_only,
+            )
         except (PermissionError, subprocess.CalledProcessError) as exc:
             logger.error("Installation failed: %s", exc)
             return 1
