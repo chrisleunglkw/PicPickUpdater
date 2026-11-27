@@ -8,6 +8,7 @@ Lightweight Windows utility to check for and silently install [PicPick](https://
 - **Auto-detects PicPick** via Windows Uninstall registry keys and standard install directories (`Program Files (x86)`, `Program Files`, `%LOCALAPPDATA%\Programs`).
 - **Safe version comparison** using parsed numeric version tuples (`7.2.8.0` vs `7.7.0`) so newer local builds are never downgraded.
 - **Clean temporary download & silent install** using `tempfile.TemporaryDirectory` and `subprocess.run(..., check=True)`.
+- **Handles running PicPick automatically** by gracefully closing `picpick.exe` before updating and relaunching it afterward (opt-out with `--no-close` / `--no-relaunch`).
 - **CLI flags** for checking, dry-running, custom paths, and fresh installs.
 
 ## Usage

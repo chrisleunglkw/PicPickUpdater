@@ -97,6 +97,29 @@ class CliTests(unittest.TestCase):
             code = main.main(["--check"])
         self.assertEqual(code, 1)
 
+    def test_main_closes_and_relaunches_running_picpick(self) -> None:
+        exe = Path("C:/PicPick/picpick.exe")
+        with (
+            mock.patch.object(main, "find_picpick_exe", return_value=exe),
+            mock.patch.object(main, "get_file_version", return_value="7.2.8.0"),
+            mock.patch.object(
+                main,
+                "fetch_latest_release",
+                return_value=("7.7.0", "https://download.picpick.net/7.7.0/picpick_inst.exe"),
+            ),
+            mock.patch.object(main, "is_process_running", return_value=True),
+            mock.patch.object(main, "stop_process") as mock_stop,
+            mock.patch.object(main, "download_installer", return_value=Path("C:/tmp/picpick_inst.exe")),
+            mock.patch.object(main, "run_silent_installer") as mock_install,
+            mock.patch.object(main, "relaunch_app") as mock_relaunch,
+            mock.patch.object(Path, "is_file", return_value=True),
+        ):
+            code = main.main([])
+        self.assertEqual(code, 0)
+        mock_stop.assert_called_once_with("picpick.exe")
+        mock_install.assert_called_once()
+        mock_relaunch.assert_called_once_with(exe)
+
 
 @unittest.skipUnless(sys.platform == "win32", "Windows-only PE version test")
 class WindowsFileVersionTests(unittest.TestCase):

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -243,6 +244,36 @@ def is_process_running(exe_name: str = "picpick.exe") -> bool:
     return exe_name.lower() in result.stdout.lower()
 
 
+def stop_process(exe_name: str = "picpick.exe", timeout: float = 5.0) -> None:
+    """Gracefully close exe_name, force-terminating if it does not exit within timeout."""
+    if sys.platform != "win32" or not is_process_running(exe_name):
+        return
+    subprocess.run(["taskkill", "/IM", exe_name], capture_output=True, text=True, check=False)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not is_process_running(exe_name):
+            return
+        time.sleep(0.25)
+    subprocess.run(["taskkill", "/IM", exe_name, "/F"], capture_output=True, text=True, check=False)
+    time.sleep(0.5)
+    if is_process_running(exe_name):
+        raise RuntimeError(f"Could not close running {exe_name}. Please close it manually and retry.")
+
+
+def relaunch_app(exe_path: Path) -> None:
+    """Launch exe_path detached so the updater can exit immediately."""
+    creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+        subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+    )
+    subprocess.Popen(
+        [str(exe_path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+    )
+
+
 def run_silent_installer(installer_path: Path) -> None:
     """Run the downloaded PicPick installer silently and wait for completion."""
     try:
@@ -276,6 +307,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--exe-path",
         help="Explicit path to picpick.exe (skips auto-detection).",
+    )
+    parser.add_argument(
+        "--no-close",
+        action="store_true",
+        help="Do not automatically close a running picpick.exe before updating.",
+    )
+    parser.add_argument(
+        "--no-relaunch",
+        action="store_true",
+        help="Do not relaunch picpick.exe after updating if it was running.",
     )
     parser.add_argument(
         "-v",
@@ -342,10 +383,19 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("[dry-run] Would download %s and run silent installer (/S).", exe_url)
         return 0
 
-    if is_process_running("picpick.exe"):
-        logger.warning(
-            "picpick.exe is currently running. Close it if the silent installer cannot replace files."
-        )
+    was_running = is_process_running("picpick.exe")
+    if was_running:
+        if args.no_close:
+            logger.warning(
+                "picpick.exe is currently running. The silent installer may abort if files are locked."
+            )
+        else:
+            logger.info("Closing running picpick.exe before updating...")
+            try:
+                stop_process("picpick.exe")
+            except RuntimeError as exc:
+                logger.error("%s", exc)
+                return 1
 
     with tempfile.TemporaryDirectory(prefix="picpick_updater_") as tmp_dir:
         logger.info("Downloading %s...", exe_url)
@@ -356,6 +406,12 @@ def main(argv: list[str] | None = None) -> int:
         except (PermissionError, subprocess.CalledProcessError) as exc:
             logger.error("Installation failed: %s", exc)
             return 1
+
+    if was_running and not args.no_close and not args.no_relaunch:
+        relaunch_path = exe_path or find_picpick_exe(args.exe_path)
+        if relaunch_path is not None and relaunch_path.is_file():
+            logger.info("Relaunching %s...", relaunch_path)
+            relaunch_app(relaunch_path)
 
     logger.info("PicPick successfully updated to %s.", latest_version)
     return 0
